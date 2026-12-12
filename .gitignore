@@ -1,0 +1,28 @@
+# Excluded project
+Game_DEMO-main/
+
+# Python environments & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Test output screenshots
+screenshots/
+
+# Large binary APKs (exceeds GitHub 100 MB limit)
+*.apk
+test-assets/
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

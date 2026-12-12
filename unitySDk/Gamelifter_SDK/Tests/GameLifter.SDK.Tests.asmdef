@@ -1,0 +1,22 @@
+{
+  "name": "GameLifter.SDK.Tests",
+  "rootNamespace": "GameLifter.SDK.Tests",
+  "references": [
+    "GameLifter.SDK"
+  ],
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": false,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}
+

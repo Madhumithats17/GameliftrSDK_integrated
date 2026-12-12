@@ -1,0 +1,27 @@
+{
+  "name": "com.gamelifter.sdk",
+  "version": "0.1.0",
+  "displayName": "GameLifter SDK",
+  "description": "Clean, modular, and reusable Unity SDK for external test automation and runtime inspection via WebSocket and JSON.",
+  "unity": "2021.3",
+  "dependencies": {
+    "com.unity.ugui": "1.0.0"
+  },
+  "keywords": [
+    "gamelifter",
+    "automation",
+    "testing",
+    "websocket",
+    "qa"
+  ],
+  "author": {
+    "name": "GameLifter Team"
+  },
+  "samples": [
+    {
+      "displayName": "Basic Bootstrap Sample",
+      "description": "Minimal MonoBehaviour component to initialize and run the GameLifter SDK in a scene.",
+      "path": "Samples~/BasicBootstrap"
+    }
+  ]
+}
