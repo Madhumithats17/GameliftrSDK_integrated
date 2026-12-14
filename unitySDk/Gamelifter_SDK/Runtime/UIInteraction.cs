@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Reflection;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -53,6 +54,12 @@ namespace GameLifter.SDK
     }
 
     /// <summary>
+    /// Delegate signature for game-registered UI actions invoked via <c>ui.invoke</c>.
+    /// Executes on the Unity main thread for a specific registered target UI element.
+    /// </summary>
+    public delegate UIInteractionOutcome UIActionHandler(int instanceId, string path, string action, string argumentsJson);
+
+    /// <summary>
     /// Provider interface that separates Unity UI interaction execution from
     /// WebSocket transport and JSON command routing.
     /// </summary>
@@ -63,6 +70,11 @@ namespace GameLifter.SDK
         /// identified by its runtime instanceId (component or GameObject instanceId) and/or hierarchy path.
         /// </summary>
         UIInteractionOutcome ExecuteInteraction(int instanceId, string path, string operation, string value);
+
+        /// <summary>
+        /// Invokes an explicitly registered custom UI action (<c>ui.invoke</c>) on a target UI element.
+        /// </summary>
+        UIInteractionOutcome InvokeAction(int instanceId, string path, string action, string argumentsJson);
     }
 
     /// <summary>
@@ -80,6 +92,218 @@ namespace GameLifter.SDK
         public const string OpClick = "click";
         public const string OpSetText = "set_text";
         public const string OpSetValue = "set_value";
+        public const string OpInvoke = "invoke";
+
+        private readonly object _actionLock = new object();
+        private readonly Dictionary<string, UIActionHandler> _registeredActions =
+            new Dictionary<string, UIActionHandler>(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Registers an explicit custom UI action handler scoped to a specific component or GameObject instanceId.
+        /// </summary>
+        public void RegisterAction(int instanceId, string actionName, UIActionHandler handler)
+        {
+            if (instanceId == 0)
+            {
+                throw new ArgumentException("instanceId must be non-zero.", "instanceId");
+            }
+            if (handler == null)
+            {
+                throw new ArgumentNullException("handler");
+            }
+            string normalizedAction = ValidateActionName(actionName);
+            string key = BuildInstanceActionKey(instanceId, normalizedAction);
+            lock (_actionLock)
+            {
+                if (_registeredActions.ContainsKey(key))
+                {
+                    throw new InvalidOperationException("Action '" + normalizedAction + "' is already registered for instanceId " + instanceId + ".");
+                }
+                _registeredActions[key] = handler;
+            }
+        }
+
+        /// <summary>
+        /// Registers an explicit custom UI action handler scoped to a specific hierarchy path.
+        /// </summary>
+        public void RegisterAction(string hierarchyPath, string actionName, UIActionHandler handler)
+        {
+            if (string.IsNullOrWhiteSpace(hierarchyPath))
+            {
+                throw new ArgumentException("hierarchyPath cannot be null or empty.", "hierarchyPath");
+            }
+            if (handler == null)
+            {
+                throw new ArgumentNullException("handler");
+            }
+            string normalizedAction = ValidateActionName(actionName);
+            string key = BuildPathActionKey(hierarchyPath.Trim(), normalizedAction);
+            lock (_actionLock)
+            {
+                if (_registeredActions.ContainsKey(key))
+                {
+                    throw new InvalidOperationException("Action '" + normalizedAction + "' is already registered for path '" + hierarchyPath.Trim() + "'.");
+                }
+                _registeredActions[key] = handler;
+            }
+        }
+
+        /// <summary>
+        /// Unregisters a custom UI action handler for a specific instanceId.
+        /// </summary>
+        public bool UnregisterAction(int instanceId, string actionName)
+        {
+            if (instanceId == 0 || string.IsNullOrWhiteSpace(actionName))
+            {
+                return false;
+            }
+            string key = BuildInstanceActionKey(instanceId, actionName.Trim());
+            lock (_actionLock)
+            {
+                return _registeredActions.Remove(key);
+            }
+        }
+
+        /// <summary>
+        /// Unregisters a custom UI action handler for a specific hierarchy path.
+        /// </summary>
+        public bool UnregisterAction(string hierarchyPath, string actionName)
+        {
+            if (string.IsNullOrWhiteSpace(hierarchyPath) || string.IsNullOrWhiteSpace(actionName))
+            {
+                return false;
+            }
+            string key = BuildPathActionKey(hierarchyPath.Trim(), actionName.Trim());
+            lock (_actionLock)
+            {
+                return _registeredActions.Remove(key);
+            }
+        }
+
+        public UIInteractionOutcome InvokeAction(int instanceId, string path, string action, string argumentsJson)
+        {
+            string normalizedPath = string.IsNullOrWhiteSpace(path) ? string.Empty : path.Trim();
+            string normalizedAction = string.IsNullOrWhiteSpace(action) ? string.Empty : action.Trim();
+            string targetDesc = FormatTargetDescription(instanceId, normalizedPath);
+
+            if (instanceId == 0 && string.IsNullOrEmpty(normalizedPath))
+            {
+                return UIInteractionOutcome.CreateFailure(
+                    OpInvoke,
+                    targetDesc,
+                    instanceId,
+                    normalizedPath,
+                    "Missing target identifier: provide a valid 'instanceId' or hierarchy 'path'.");
+            }
+
+            if (string.IsNullOrEmpty(normalizedAction))
+            {
+                return UIInteractionOutcome.CreateFailure(
+                    OpInvoke,
+                    targetDesc,
+                    instanceId,
+                    normalizedPath,
+                    "Missing required 'action' field.");
+            }
+
+            ResolvedTarget resolved = ResolveTarget(instanceId, normalizedPath);
+            if (resolved.GameObject == null)
+            {
+                return UIInteractionOutcome.CreateFailure(
+                    OpInvoke,
+                    targetDesc,
+                    instanceId,
+                    normalizedPath,
+                    string.Format("Target UI element not found ({0}).", targetDesc));
+            }
+
+            GameObject go = resolved.GameObject;
+            string resolvedPath = resolved.HierarchyPath;
+            int reportInstanceId = resolved.MatchedComponent != null
+                ? resolved.MatchedComponent.GetInstanceID()
+                : (instanceId != 0 ? instanceId : go.GetInstanceID());
+            targetDesc = FormatTargetDescription(reportInstanceId, resolvedPath);
+
+            if (!go.activeInHierarchy)
+            {
+                return UIInteractionOutcome.CreateFailure(
+                    OpInvoke,
+                    targetDesc,
+                    reportInstanceId,
+                    resolvedPath,
+                    string.Format("Target UI element '{0}' ({1}) is inactive in the scene hierarchy.", go.name, resolvedPath));
+            }
+
+            Selectable selectable = (resolved.MatchedComponent as Selectable) ?? go.GetComponent<Selectable>();
+            if (selectable != null && !selectable.IsInteractable())
+            {
+                return UIInteractionOutcome.CreateFailure(
+                    OpInvoke,
+                    targetDesc,
+                    reportInstanceId,
+                    resolvedPath,
+                    string.Format("Target UI element '{0}' ({1}) is not interactable.", go.name, resolvedPath));
+            }
+
+            UIActionHandler handler = FindRegisteredAction(reportInstanceId, go.GetInstanceID(), resolvedPath, normalizedAction);
+            if (handler == null)
+            {
+                return UIInteractionOutcome.CreateFailure(
+                    OpInvoke,
+                    targetDesc,
+                    reportInstanceId,
+                    resolvedPath,
+                    string.Format("Action '{0}' is not registered for UI element '{1}' ({2}).", normalizedAction, go.name, resolvedPath));
+            }
+
+            UIInteractionOutcome outcome = handler(reportInstanceId, resolvedPath, normalizedAction, argumentsJson ?? "{}");
+            if (outcome == null)
+            {
+                return UIInteractionOutcome.CreateFailure(
+                    OpInvoke,
+                    targetDesc,
+                    reportInstanceId,
+                    resolvedPath,
+                    string.Format("Registered action '{0}' returned a null outcome.", normalizedAction));
+            }
+
+            return outcome;
+        }
+
+        private UIActionHandler FindRegisteredAction(int componentOrTargetId, int gameObjectId, string resolvedPath, string actionName)
+        {
+            lock (_actionLock)
+            {
+                if (componentOrTargetId != 0 && _registeredActions.TryGetValue(BuildInstanceActionKey(componentOrTargetId, actionName), out UIActionHandler byCompId))
+                {
+                    return byCompId;
+                }
+                if (gameObjectId != 0 && gameObjectId != componentOrTargetId && _registeredActions.TryGetValue(BuildInstanceActionKey(gameObjectId, actionName), out UIActionHandler byGoId))
+                {
+                    return byGoId;
+                }
+                if (!string.IsNullOrEmpty(resolvedPath) && _registeredActions.TryGetValue(BuildPathActionKey(resolvedPath, actionName), out UIActionHandler byPath))
+                {
+                    return byPath;
+                }
+            }
+            return null;
+        }
+
+        private static string ValidateActionName(string actionName)
+        {
+            return CustomCommandRegistry.ValidateAndNormalizeCommandName(actionName);
+        }
+
+        private static string BuildInstanceActionKey(int instanceId, string actionName)
+        {
+            return "id:" + instanceId.ToString(CultureInfo.InvariantCulture) + ":" + actionName;
+        }
+
+        private static string BuildPathActionKey(string path, string actionName)
+        {
+            return "path:" + path + ":" + actionName;
+        }
 
         public UIInteractionOutcome ExecuteInteraction(int instanceId, string path, string operation, string value)
         {
@@ -151,7 +375,7 @@ namespace GameLifter.SDK
             }
             else if (normalizedOp == OpSetText)
             {
-                return ExecuteInputFieldSetText(go, resolved.MatchedComponent as InputField, value, reportInstanceId, resolvedPath, targetDesc);
+                return ExecuteInputFieldSetText(go, resolved.MatchedComponent, value, reportInstanceId, resolvedPath, targetDesc);
             }
             else // OpSetValue
             {
@@ -211,53 +435,107 @@ namespace GameLifter.SDK
 
         private static UIInteractionOutcome ExecuteInputFieldSetText(
             GameObject go,
-            InputField matchedInput,
+            Component matchedComponent,
             string value,
             int reportInstanceId,
             string resolvedPath,
             string targetDesc)
         {
-            InputField inputField = matchedInput != null ? matchedInput : go.GetComponent<InputField>();
-            if (inputField == null)
+            InputField inputField = (matchedComponent as InputField) ?? (matchedComponent == null ? go.GetComponent<InputField>() : null);
+            if (inputField != null)
+            {
+                int inputId = inputField.GetInstanceID();
+                targetDesc = FormatTargetDescription(inputId, resolvedPath);
+
+                if (value == null)
+                {
+                    return UIInteractionOutcome.CreateFailure(
+                        OpSetText,
+                        targetDesc,
+                        inputId,
+                        resolvedPath,
+                        "Operation 'set_text' requires a non-null string 'value' field.");
+                }
+
+                if (!inputField.IsInteractable())
+                {
+                    return UIInteractionOutcome.CreateFailure(
+                        OpSetText,
+                        targetDesc,
+                        inputId,
+                        resolvedPath,
+                        string.Format("Target InputField '{0}' ({1}) is not interactable.", go.name, resolvedPath));
+                }
+
+                inputField.text = value;
+                return UIInteractionOutcome.CreateSuccess(
+                    OpSetText,
+                    targetDesc,
+                    inputId,
+                    resolvedPath,
+                    string.Format("Set text on InputField '{0}' ({1}).", go.name, resolvedPath));
+            }
+
+            Component tmpInput = IsTmpInputField(matchedComponent)
+                ? matchedComponent
+                : (matchedComponent == null ? UnityUIDiscoveryProvider.FindTmpInputField(go) : null);
+
+            if (tmpInput == null)
             {
                 return UIInteractionOutcome.CreateFailure(
                     OpSetText,
                     targetDesc,
                     reportInstanceId,
                     resolvedPath,
-                    string.Format("Operation 'set_text' requires an InputField component, but none is available on '{0}' ({1}).", go.name, resolvedPath));
+                    string.Format("Operation 'set_text' requires an InputField or TMP_InputField component, but none is available on '{0}' ({1}).", go.name, resolvedPath));
             }
 
-            int inputId = inputField.GetInstanceID();
-            targetDesc = FormatTargetDescription(inputId, resolvedPath);
+            int tmpId = tmpInput.GetInstanceID();
+            targetDesc = FormatTargetDescription(tmpId, resolvedPath);
 
             if (value == null)
             {
                 return UIInteractionOutcome.CreateFailure(
                     OpSetText,
                     targetDesc,
-                    inputId,
+                    tmpId,
                     resolvedPath,
                     "Operation 'set_text' requires a non-null string 'value' field.");
             }
 
-            if (!inputField.IsInteractable())
+            if (!UnityUIDiscoveryProvider.GetTmpInputFieldInteractable(tmpInput))
             {
                 return UIInteractionOutcome.CreateFailure(
                     OpSetText,
                     targetDesc,
-                    inputId,
+                    tmpId,
                     resolvedPath,
-                    string.Format("Target InputField '{0}' ({1}) is not interactable.", go.name, resolvedPath));
+                    string.Format("Target TMP_InputField '{0}' ({1}) is not interactable.", go.name, resolvedPath));
             }
 
-            inputField.text = value;
+            PropertyInfo textProp = tmpInput.GetType().GetProperty("text", BindingFlags.Public | BindingFlags.Instance);
+            if (textProp == null || !textProp.CanWrite)
+            {
+                return UIInteractionOutcome.CreateFailure(
+                    OpSetText,
+                    targetDesc,
+                    tmpId,
+                    resolvedPath,
+                    string.Format("TMP_InputField '{0}' ({1}) does not expose a writable text property.", go.name, resolvedPath));
+            }
+
+            textProp.SetValue(tmpInput, value, null);
             return UIInteractionOutcome.CreateSuccess(
                 OpSetText,
                 targetDesc,
-                inputId,
+                tmpId,
                 resolvedPath,
-                string.Format("Set text on InputField '{0}' ({1}).", go.name, resolvedPath));
+                string.Format("Set text on TMP_InputField '{0}' ({1}).", go.name, resolvedPath));
+        }
+
+        private static bool IsTmpInputField(Component component)
+        {
+            return component != null && string.Equals(component.GetType().FullName, "TMPro.TMP_InputField", StringComparison.Ordinal);
         }
 
         private static UIInteractionOutcome ExecuteSetValue(
@@ -511,6 +789,9 @@ namespace GameLifter.SDK
 
             InputField input = go.GetComponent<InputField>();
             if (input != null && input.GetInstanceID() == instanceId) return input;
+
+            Component tmpInput = UnityUIDiscoveryProvider.FindTmpInputField(go);
+            if (tmpInput != null && tmpInput.GetInstanceID() == instanceId) return tmpInput;
 
             Toggle toggle = go.GetComponent<Toggle>();
             if (toggle != null && toggle.GetInstanceID() == instanceId) return toggle;

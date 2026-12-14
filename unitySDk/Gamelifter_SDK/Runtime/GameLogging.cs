@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Threading;
 using UnityEngine;
 
 namespace GameLifter.SDK
@@ -15,6 +17,40 @@ namespace GameLifter.SDK
         public string level;
         public string message;
         public string source;
+        public long sequence;
+        public string utc;
+        public string type;
+        public string stackTrace;
+        public int threadId;
+    }
+
+    /// <summary>
+    /// Protocol 1.0 log entry DTO (<c>UnityLogEntry</c>).
+    /// </summary>
+    [Serializable]
+    public class SequencedLogEntry
+    {
+        public long sequence;
+        public string utc;
+        public string level;
+        public string type;
+        public string message;
+        public string stackTrace;
+        public int threadId;
+    }
+
+    /// <summary>
+    /// Protocol 1.0 paginated log response (<c>UnityLogPage</c>).
+    /// </summary>
+    [Serializable]
+    public class SequencedLogPage
+    {
+        public SequencedLogEntry[] entries;
+        public long firstAvailableSequence;
+        public long lastSequence;
+        public long nextSequence;
+        public bool gap;
+        public bool hasMore;
     }
 
     /// <summary>
@@ -38,6 +74,12 @@ namespace GameLifter.SDK
         /// capped at the requested limit.
         /// </summary>
         LogEntry[] GetLogs(string levelFilter = null, int limit = 50, string sourceFilter = null);
+
+        /// <summary>
+        /// Retrieves sequenced log entries strictly after <paramref name="afterSequence"/>,
+        /// up to <paramref name="limit"/> entries, using Protocol 1.0 cursor pagination.
+        /// </summary>
+        SequencedLogPage GetLogsAfter(long afterSequence, int limit);
 
         /// <summary>
         /// Clears all buffered log entries.
@@ -66,10 +108,13 @@ namespace GameLifter.SDK
         public const int DefaultMaxCapacity = 500;
         public const int DefaultQueryLimit = 50;
         public const int MaxQueryLimit = 200;
+        public const int MinProtocolLogLimit = 1;
+        public const int MaxProtocolLogLimit = 64;
 
         private readonly List<LogEntry> _entries = new List<LogEntry>();
         private readonly object _lock = new object();
         private readonly int _maxCapacity;
+        private long _nextSequence = 1;
         private bool _attachedToUnityLog;
 
         public GameLogService(int maxCapacity = DefaultMaxCapacity)
@@ -136,7 +181,7 @@ namespace GameLifter.SDK
                     break;
             }
 
-            AddLog(level, condition, SourceGame);
+            AddLogInternal(level, condition, SourceGame, type.ToString(), stackTrace);
         }
 
         public bool IsSupportedLogLevel(string level)
@@ -169,6 +214,12 @@ namespace GameLifter.SDK
 
         public void AddLog(string level, string message, string source = SourceSDK)
         {
+            string canonicalLevel = NormalizeLogLevel(level) ?? LevelInfo;
+            AddLogInternal(canonicalLevel, message, source, MapLevelToUnityType(canonicalLevel), string.Empty);
+        }
+
+        private void AddLogInternal(string level, string message, string source, string unityType, string stackTrace)
+        {
             if (string.IsNullOrEmpty(message))
             {
                 return;
@@ -177,22 +228,117 @@ namespace GameLifter.SDK
             string canonicalLevel = NormalizeLogLevel(level) ?? LevelInfo;
             string normalizedSource = string.IsNullOrWhiteSpace(source) ? SourceSDK : source.Trim().ToLowerInvariant();
             string safeMessage = MessageHandler.SanitizeMessageForLogging(message);
-
-            LogEntry entry = new LogEntry
-            {
-                timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                level = canonicalLevel,
-                message = safeMessage,
-                source = normalizedSource
-            };
+            string safeStackTrace = string.IsNullOrEmpty(stackTrace)
+                ? string.Empty
+                : MessageHandler.SanitizeMessageForLogging(stackTrace);
+            DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
 
             lock (_lock)
             {
+                long seq = _nextSequence++;
+                LogEntry entry = new LogEntry
+                {
+                    timestamp = nowUtc.ToUnixTimeMilliseconds(),
+                    level = canonicalLevel,
+                    message = safeMessage,
+                    source = normalizedSource,
+                    sequence = seq,
+                    utc = nowUtc.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture),
+                    type = string.IsNullOrEmpty(unityType) ? MapLevelToUnityType(canonicalLevel) : unityType,
+                    stackTrace = safeStackTrace,
+                    threadId = Thread.CurrentThread.ManagedThreadId
+                };
+
                 if (_entries.Count >= _maxCapacity)
                 {
                     _entries.RemoveAt(0);
                 }
                 _entries.Add(entry);
+            }
+        }
+
+        private static string MapLevelToUnityType(string canonicalLevel)
+        {
+            if (canonicalLevel == LevelWarning) return "Warning";
+            if (canonicalLevel == LevelError) return "Error";
+            return "Log";
+        }
+
+        public SequencedLogPage GetLogsAfter(long afterSequence, int limit)
+        {
+            if (afterSequence < 0)
+            {
+                throw new ArgumentOutOfRangeException("afterSequence", "afterSequence must be non-negative.");
+            }
+            if (limit < MinProtocolLogLimit || limit > MaxProtocolLogLimit)
+            {
+                throw new ArgumentOutOfRangeException(
+                    "limit",
+                    string.Format(CultureInfo.InvariantCulture, "limit must be between {0} and {1}.", MinProtocolLogLimit, MaxProtocolLogLimit));
+            }
+
+            lock (_lock)
+            {
+                if (_entries.Count == 0)
+                {
+                    long latestSeq = _nextSequence - 1;
+                    return new SequencedLogPage
+                    {
+                        entries = new SequencedLogEntry[0],
+                        firstAvailableSequence = 0,
+                        lastSequence = latestSeq,
+                        nextSequence = afterSequence,
+                        gap = false,
+                        hasMore = false
+                    };
+                }
+
+                long firstAvailable = _entries[0].sequence;
+                long lastAvailable = _entries[_entries.Count - 1].sequence;
+                bool gap = afterSequence < (firstAvailable - 1);
+
+                var matched = new List<SequencedLogEntry>();
+                bool hasMore = false;
+
+                for (int i = 0; i < _entries.Count; i++)
+                {
+                    LogEntry e = _entries[i];
+                    if (e.sequence <= afterSequence)
+                    {
+                        continue;
+                    }
+
+                    if (matched.Count >= limit)
+                    {
+                        hasMore = true;
+                        break;
+                    }
+
+                    matched.Add(new SequencedLogEntry
+                    {
+                        sequence = e.sequence,
+                        utc = e.utc ?? string.Empty,
+                        level = e.level ?? LevelInfo,
+                        type = e.type ?? "Log",
+                        message = e.message ?? string.Empty,
+                        stackTrace = e.stackTrace ?? string.Empty,
+                        threadId = e.threadId
+                    });
+                }
+
+                long nextSeq = matched.Count > 0
+                    ? matched[matched.Count - 1].sequence
+                    : Math.Max(afterSequence, lastAvailable);
+
+                return new SequencedLogPage
+                {
+                    entries = matched.ToArray(),
+                    firstAvailableSequence = firstAvailable,
+                    lastSequence = lastAvailable,
+                    nextSequence = nextSeq,
+                    gap = gap,
+                    hasMore = hasMore
+                };
             }
         }
 

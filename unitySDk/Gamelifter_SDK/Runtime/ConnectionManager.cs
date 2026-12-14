@@ -49,6 +49,8 @@ namespace GameLifter.SDK
             public DateTime ConnectedAtUtc;
             public volatile bool HandshakeCompleted;
             public volatile bool TimeoutClosed;
+            public volatile bool IsClosing;
+            public readonly SemaphoreSlim WriteLock = new SemaphoreSlim(1, 1);
         }
 
         private class QueuedRequest
@@ -148,6 +150,13 @@ namespace GameLifter.SDK
             {
                 foreach (ActiveClientConnection conn in _connectedClients)
                 {
+                    conn.IsClosing = true;
+                    lock (conn.Session.LogSubscriptionLock)
+                    {
+                        conn.Session.IsLogSubscribed = false;
+                        conn.Session.IsLogSendInFlight = false;
+                        conn.Session.LogSubscriptionGeneration++;
+                    }
                     try { conn.Client.Close(); } catch (Exception) { }
                 }
                 _connectedClients.Clear();
@@ -195,6 +204,128 @@ namespace GameLifter.SDK
             }
 
             FlushLogsOnMainThread();
+            PumpSubscribedLogsOnMainThread();
+        }
+
+        private void PumpSubscribedLogsOnMainThread()
+        {
+            if (!_isRunning)
+            {
+                return;
+            }
+
+            List<ActiveClientConnection> candidates = null;
+            lock (_clientsLock)
+            {
+                for (int i = 0; i < _connectedClients.Count; i++)
+                {
+                    ActiveClientConnection conn = _connectedClients[i];
+                    if (conn != null &&
+                        !conn.IsClosing &&
+                        conn.HandshakeCompleted &&
+                        conn.Session.IsAuthenticated &&
+                        conn.Session.IsLogSubscribed &&
+                        !conn.Session.IsLogSendInFlight)
+                    {
+                        if (candidates == null)
+                        {
+                            candidates = new List<ActiveClientConnection>();
+                        }
+                        candidates.Add(conn);
+                    }
+                }
+            }
+
+            if (candidates == null)
+            {
+                return;
+            }
+
+            CancellationToken token = _cts != null ? _cts.Token : CancellationToken.None;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                ActiveClientConnection conn = candidates[i];
+                string eventJson = null;
+                long batchLastSequence = 0;
+                long expectedGeneration = 0;
+
+                lock (conn.Session.LogSubscriptionLock)
+                {
+                    if (conn.IsClosing || !conn.Session.IsLogSubscribed || conn.Session.IsLogSendInFlight)
+                    {
+                        continue;
+                    }
+
+                    eventJson = _messageHandler.TryBuildLogPushEventJson(conn.Session, out batchLastSequence);
+                    if (string.IsNullOrEmpty(eventJson))
+                    {
+                        continue;
+                    }
+
+                    // Capture the current subscription generation and mark in-flight before dispatching.
+                    // Delivery is best-effort while connected: a successful stream write confirms writing
+                    // to the OS TCP send buffer (not application-level receipt). Clients recover missed
+                    // entries after reconnect via logs.get(afterSequence), within the 500-entry buffer limit.
+                    expectedGeneration = conn.Session.LogSubscriptionGeneration;
+                    conn.Session.IsLogSendInFlight = true;
+                }
+
+                ActiveClientConnection target = conn;
+                string payloadJson = eventJson;
+                long targetSeq = batchLastSequence;
+                long targetGen = expectedGeneration;
+                Task.Run(() => SendLogBatchAsync(target, payloadJson, targetSeq, targetGen, token));
+            }
+        }
+
+        /// <summary>
+        /// Asynchronously writes a serialized <c>logs</c> push batch under the per-connection write lock.
+        /// Best-effort while connected: advancing <see cref="ClientSession.LastSentLogSequence"/> occurs
+        /// only after writing to the OS TCP send buffer succeeds AND only if the subscription generation
+        /// matches <paramref name="expectedGeneration"/> (preventing stale sends from overwriting a rewound cursor).
+        /// Reconnects recover missed logs via <c>logs.get</c> subject to the 500-entry ring buffer capacity.
+        /// </summary>
+        private async Task SendLogBatchAsync(
+            ActiveClientConnection connection,
+            string eventJson,
+            long batchLastSequence,
+            long expectedGeneration,
+            CancellationToken token)
+        {
+            try
+            {
+                if (connection.IsClosing || !_isRunning || token.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                byte[] payloadBytes = Encoding.UTF8.GetBytes(eventJson);
+                bool sent = await SendWebSocketFrameLockedAsync(connection, 0x1, payloadBytes, token).ConfigureAwait(false);
+                if (sent)
+                {
+                    lock (connection.Session.LogSubscriptionLock)
+                    {
+                        if (connection.Session.IsLogSubscribed &&
+                            connection.Session.LogSubscriptionGeneration == expectedGeneration &&
+                            batchLastSequence > connection.Session.LastSentLogSequence)
+                        {
+                            connection.Session.LastSentLogSequence = batchLastSequence;
+                        }
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                // Delivery failed or client disconnected: do not advance LastSentLogSequence
+                // and do not log via Debug.Log to avoid recursive logging loops.
+            }
+            finally
+            {
+                lock (connection.Session.LogSubscriptionLock)
+                {
+                    connection.Session.IsLogSendInFlight = false;
+                }
+            }
         }
 
         private void EnforceAuthenticationTimeouts()
@@ -240,7 +371,7 @@ namespace GameLifter.SDK
                         {
                             if (target.Stream != null)
                             {
-                                SendCloseFrameWithCodeAsync(target.Stream, 1008, "Authentication timeout exceeded.", CancellationToken.None).GetAwaiter().GetResult();
+                                SendCloseFrameWithCodeAsync(target, 1008, "Authentication timeout exceeded.", CancellationToken.None).GetAwaiter().GetResult();
                             }
                         }
                         catch (Exception) { }
@@ -356,18 +487,18 @@ namespace GameLifter.SDK
                             if (!frame.IsFin)
                             {
                                 // RFC 6455 Section 5.5: Control frames MUST NOT be fragmented (Close 1002 Protocol Error)
-                                await SendCloseFrameWithCodeAsync(stream, 1002, "Control frames must not be fragmented.", token).ConfigureAwait(false);
+                                await SendCloseFrameWithCodeAsync(connection, 1002, "Control frames must not be fragmented.", token).ConfigureAwait(false);
                                 break;
                             }
 
                             if (frame.Opcode == 0x8) // Close frame
                             {
-                                await SendWebSocketFrameAsync(stream, 0x8, new byte[0], token).ConfigureAwait(false);
+                                await SendWebSocketFrameLockedAsync(connection, 0x8, new byte[0], token).ConfigureAwait(false);
                                 break;
                             }
                             else if (frame.Opcode == 0x9) // Ping control frame -> reply with Pong control frame (0xA)
                             {
-                                await SendWebSocketFrameAsync(stream, 0xA, frame.Payload, token).ConfigureAwait(false);
+                                await SendWebSocketFrameLockedAsync(connection, 0xA, frame.Payload, token).ConfigureAwait(false);
                             }
                             continue;
                         }
@@ -378,13 +509,13 @@ namespace GameLifter.SDK
                             if (fragmentedBuffer == null)
                             {
                                 // Unexpected continuation frame without an initial FIN=0 data frame (Close 1002 Protocol Error)
-                                await SendCloseFrameWithCodeAsync(stream, 1002, "Unexpected continuation frame.", token).ConfigureAwait(false);
+                                await SendCloseFrameWithCodeAsync(connection, 1002, "Unexpected continuation frame.", token).ConfigureAwait(false);
                                 break;
                             }
 
                             if (fragmentedBuffer.Length + frame.Payload.Length > MaxPayloadBytes)
                             {
-                                await SendCloseFrameWithCodeAsync(stream, 1009, "Fragmented message exceeds maximum size.", token).ConfigureAwait(false);
+                                await SendCloseFrameWithCodeAsync(connection, 1009, "Fragmented message exceeds maximum size.", token).ConfigureAwait(false);
                                 break;
                             }
 
@@ -400,7 +531,7 @@ namespace GameLifter.SDK
 
                                 if (completedOpcode == 0x1)
                                 {
-                                    bool keepAlive = await ProcessTextPayloadAsync(stream, completePayload, session, token).ConfigureAwait(false);
+                                    bool keepAlive = await ProcessTextPayloadAsync(connection, completePayload, session, token).ConfigureAwait(false);
                                     if (!keepAlive)
                                     {
                                         break;
@@ -415,7 +546,7 @@ namespace GameLifter.SDK
                                 // New data frame started before previous fragmented message finished (Close 1002 Protocol Error)
                                 fragmentedBuffer.Dispose();
                                 fragmentedBuffer = null;
-                                await SendCloseFrameWithCodeAsync(stream, 1002, "Interleaved data frame during fragmentation.", token).ConfigureAwait(false);
+                                await SendCloseFrameWithCodeAsync(connection, 1002, "Interleaved data frame during fragmentation.", token).ConfigureAwait(false);
                                 break;
                             }
 
@@ -427,7 +558,7 @@ namespace GameLifter.SDK
                             }
                             else if (frame.Opcode == 0x1) // Unfragmented text frame
                             {
-                                bool keepAlive = await ProcessTextPayloadAsync(stream, frame.Payload, session, token).ConfigureAwait(false);
+                                bool keepAlive = await ProcessTextPayloadAsync(connection, frame.Payload, session, token).ConfigureAwait(false);
                                 if (!keepAlive)
                                 {
                                     break;
@@ -436,7 +567,7 @@ namespace GameLifter.SDK
                         }
                         else
                         {
-                            await SendCloseFrameWithCodeAsync(stream, 1003, "Unsupported WebSocket opcode.", token).ConfigureAwait(false);
+                            await SendCloseFrameWithCodeAsync(connection, 1003, "Unsupported WebSocket opcode.", token).ConfigureAwait(false);
                             break;
                         }
                     }
@@ -468,8 +599,15 @@ namespace GameLifter.SDK
             }
             finally
             {
+                connection.IsClosing = true;
                 session.IsAuthenticated = false;
                 session.SessionId = null;
+                lock (session.LogSubscriptionLock)
+                {
+                    session.IsLogSubscribed = false;
+                    session.IsLogSendInFlight = false;
+                    session.LogSubscriptionGeneration++;
+                }
                 connection.Stream = null;
                 connection.HandshakeCompleted = false;
 
@@ -477,12 +615,23 @@ namespace GameLifter.SDK
                 {
                     _connectedClients.Remove(connection);
                 }
+
+                try
+                {
+                    if (connection.WriteLock.Wait(500))
+                    {
+                        connection.WriteLock.Release();
+                    }
+                    connection.WriteLock.Dispose();
+                }
+                catch (Exception) { }
+
                 LogDebug("Client disconnected.");
             }
         }
 
         private async Task<bool> ProcessTextPayloadAsync(
-            NetworkStream stream,
+            ActiveClientConnection connection,
             byte[] payload,
             ClientSession session,
             CancellationToken token)
@@ -495,7 +644,7 @@ namespace GameLifter.SDK
             LogDebug("Sending response: " + responseJson);
 
             byte[] responseBytes = Encoding.UTF8.GetBytes(responseJson);
-            await SendWebSocketFrameAsync(stream, 0x1, responseBytes, token).ConfigureAwait(false);
+            await SendWebSocketFrameLockedAsync(connection, 0x1, responseBytes, token).ConfigureAwait(false);
 
             // If an explicit authentication attempt failed, send a WebSocket close frame (1008 Policy Violation) and terminate the connection
             if (session.ShouldCloseConnection)
@@ -503,7 +652,7 @@ namespace GameLifter.SDK
                 LogDebug("Closing client connection due to authentication failure.");
                 try
                 {
-                    await SendCloseFrameWithCodeAsync(stream, 1008, session.CloseReason ?? "Authentication failed", token).ConfigureAwait(false);
+                    await SendCloseFrameWithCodeAsync(connection, 1008, session.CloseReason ?? "Authentication failed", token).ConfigureAwait(false);
                 }
                 catch (Exception) { }
                 return false;
@@ -701,7 +850,7 @@ namespace GameLifter.SDK
             };
         }
 
-        private async Task SendCloseFrameWithCodeAsync(NetworkStream stream, ushort statusCode, string reason, CancellationToken token)
+        private async Task SendCloseFrameWithCodeAsync(ActiveClientConnection connection, ushort statusCode, string reason, CancellationToken token)
         {
             byte[] reasonBytes = string.IsNullOrEmpty(reason) ? new byte[0] : Encoding.UTF8.GetBytes(reason);
             byte[] payload = new byte[2 + reasonBytes.Length];
@@ -711,7 +860,46 @@ namespace GameLifter.SDK
             {
                 Buffer.BlockCopy(reasonBytes, 0, payload, 2, reasonBytes.Length);
             }
-            await SendWebSocketFrameAsync(stream, 0x8, payload, token).ConfigureAwait(false);
+            await SendWebSocketFrameLockedAsync(connection, 0x8, payload, token).ConfigureAwait(false);
+        }
+
+        private async Task<bool> SendWebSocketFrameLockedAsync(ActiveClientConnection connection, int opcode, byte[] payload, CancellationToken token)
+        {
+            if (connection == null || connection.IsClosing)
+            {
+                return false;
+            }
+
+            bool lockAcquired = false;
+            try
+            {
+                await connection.WriteLock.WaitAsync(token).ConfigureAwait(false);
+                lockAcquired = true;
+
+                NetworkStream stream = connection.Stream;
+                if (stream == null || connection.IsClosing)
+                {
+                    return false;
+                }
+
+                await SendWebSocketFrameAsync(stream, opcode, payload, token).ConfigureAwait(false);
+                return true;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+            finally
+            {
+                if (lockAcquired)
+                {
+                    try
+                    {
+                        connection.WriteLock.Release();
+                    }
+                    catch (ObjectDisposedException) { }
+                }
+            }
         }
 
         private async Task SendWebSocketFrameAsync(NetworkStream stream, int opcode, byte[] payload, CancellationToken token)

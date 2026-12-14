@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Reflection;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -31,6 +32,71 @@ namespace GameLifter.SDK
     }
 
     /// <summary>
+    /// Protocol 1.0 AND-match UI locator (<c>UnityUILocator</c>).
+    /// </summary>
+    [Serializable]
+    public class UILocator
+    {
+        public string framework;
+        public string automationId;
+        public string path;
+        public string name;
+        public string text;
+        public string type;
+        public int instanceId;
+
+        public bool IsEmpty()
+        {
+            return instanceId == 0
+                && string.IsNullOrEmpty(framework)
+                && string.IsNullOrEmpty(automationId)
+                && string.IsNullOrEmpty(path)
+                && string.IsNullOrEmpty(name)
+                && string.IsNullOrEmpty(text)
+                && string.IsNullOrEmpty(type);
+        }
+    }
+
+    /// <summary>
+    /// Protocol 1.0 UI element descriptor (<c>UnityUIElement</c>).
+    /// </summary>
+    [Serializable]
+    public class ProtocolUIElement
+    {
+        public int instanceId;
+        public string framework;
+        public string automationId;
+        public string path;
+        public string name;
+        public string type;
+        public string text;
+        public string value;
+        public bool active;
+        public bool interactable;
+        public bool visible;
+        public string[] actions;
+    }
+
+    /// <summary>
+    /// Protocol 1.0 paginated UI discovery snapshot (<c>UnityUIPage</c>).
+    /// </summary>
+    [Serializable]
+    public class ProtocolUIPage
+    {
+        public ProtocolUIElement[] elements;
+        public int nextOffset;
+        public bool hasMore;
+        public string sessionId;
+        public string snapshotId;
+        public string capturedAt;
+        public string applicationId;
+        public string buildId;
+        public string coverage;
+        public bool complete;
+        public bool truncated;
+    }
+
+    /// <summary>
     /// Provider interface that separates Unity UI element discovery mechanics from
     /// WebSocket transport and JSON command routing.
     /// </summary>
@@ -46,6 +112,16 @@ namespace GameLifter.SDK
         /// and optional element type filter (e.g., "Button", "Text", "InputField", "Toggle", "Slider", "Dropdown").
         /// </summary>
         UIElementInfo[] FindUIElements(string name, string elementTypeFilter = null);
+
+        /// <summary>
+        /// Protocol 1.0 paginated UI discovery (<c>ui.find</c>).
+        /// </summary>
+        ProtocolUIPage FindProtocolUIElements(UILocator locator, int offset, string sessionId, string snapshotId);
+
+        /// <summary>
+        /// Protocol 1.0 single-element UI lookup (<c>ui.get</c>).
+        /// </summary>
+        ProtocolUIElement GetProtocolUIElement(UILocator locator);
     }
 
     /// <summary>
@@ -55,18 +131,390 @@ namespace GameLifter.SDK
     /// </summary>
     public class UnityUIDiscoveryProvider : IUIDiscoveryProvider
     {
+        public const int DefaultPageSize = 50;
+        public const string FrameworkUGUI = "ugui";
         public const string TypeButton = "Button";
         public const string TypeText = "Text";
         public const string TypeInputField = "InputField";
+        public const string TypeTMPInputField = "TMP_InputField";
         public const string TypeToggle = "Toggle";
         public const string TypeSlider = "Slider";
         public const string TypeDropdown = "Dropdown";
+
+        private readonly int _pageSize;
+        private readonly Dictionary<string, ProtocolUIElement[]> _snapshotCache =
+            new Dictionary<string, ProtocolUIElement[]>(StringComparer.Ordinal);
+        private string _lastSnapshotKey;
+
+        public UnityUIDiscoveryProvider(int pageSize = DefaultPageSize)
+        {
+            if (pageSize <= 0)
+            {
+                throw new ArgumentOutOfRangeException("pageSize", "pageSize must be positive.");
+            }
+            _pageSize = pageSize;
+        }
+
+        public ProtocolUIPage FindProtocolUIElements(UILocator locator, int offset, string sessionId, string snapshotId)
+        {
+            if (offset < 0)
+            {
+                throw new ArgumentOutOfRangeException("offset", "offset must be non-negative.");
+            }
+
+            ProtocolUIElement[] matchedElements;
+            string resolvedSnapshotId;
+
+            if (!string.IsNullOrEmpty(snapshotId))
+            {
+                string cacheKey = (sessionId ?? string.Empty) + ":" + snapshotId;
+                if (!_snapshotCache.TryGetValue(cacheKey, out matchedElements))
+                {
+                    throw new KeyNotFoundException("UI snapshot '" + snapshotId + "' was not found.");
+                }
+                resolvedSnapshotId = snapshotId;
+            }
+            else
+            {
+                matchedElements = CollectProtocolElements(locator).ToArray();
+                resolvedSnapshotId = Guid.NewGuid().ToString("N");
+                string cacheKey = (sessionId ?? string.Empty) + ":" + resolvedSnapshotId;
+                if (!string.IsNullOrEmpty(_lastSnapshotKey) && _snapshotCache.Count >= 8)
+                {
+                    _snapshotCache.Remove(_lastSnapshotKey);
+                }
+                _snapshotCache[cacheKey] = matchedElements;
+                _lastSnapshotKey = cacheKey;
+            }
+
+            int totalCount = matchedElements.Length;
+            ProtocolUIElement[] pageElements;
+            int nextOffset;
+            bool hasMore;
+
+            if (offset >= totalCount)
+            {
+                pageElements = new ProtocolUIElement[0];
+                nextOffset = offset;
+                hasMore = false;
+            }
+            else
+            {
+                int count = Math.Min(_pageSize, totalCount - offset);
+                pageElements = new ProtocolUIElement[count];
+                Array.Copy(matchedElements, offset, pageElements, 0, count);
+                nextOffset = offset + count;
+                hasMore = nextOffset < totalCount;
+            }
+
+            return new ProtocolUIPage
+            {
+                elements = pageElements,
+                nextOffset = nextOffset,
+                hasMore = hasMore,
+                sessionId = sessionId ?? string.Empty,
+                snapshotId = resolvedSnapshotId,
+                capturedAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
+                applicationId = SafeGetApplicationId(),
+                buildId = SafeGetApplicationVersion(),
+                coverage = "loaded-scenes",
+                complete = !hasMore,
+                truncated = false
+            };
+        }
+
+        public ProtocolUIElement GetProtocolUIElement(UILocator locator)
+        {
+            if (locator == null || locator.IsEmpty())
+            {
+                throw new ArgumentException("UI locator must specify at least one search criterion.");
+            }
+
+            List<ProtocolUIElement> matches = CollectProtocolElements(locator);
+            if (matches.Count == 0)
+            {
+                throw new KeyNotFoundException("No UI element matched the specified locator.");
+            }
+            if (matches.Count > 1)
+            {
+                throw new InvalidOperationException(
+                    string.Format(CultureInfo.InvariantCulture, "Multiple UI elements ({0}) matched the specified locator.", matches.Count));
+            }
+
+            return matches[0];
+        }
+
+        private static List<ProtocolUIElement> CollectProtocolElements(UILocator locator)
+        {
+            var results = new List<ProtocolUIElement>();
+            if (locator != null && !string.IsNullOrEmpty(locator.framework) &&
+                !string.Equals(locator.framework, FrameworkUGUI, StringComparison.OrdinalIgnoreCase))
+            {
+                return results;
+            }
+
+            Transform[] allTransforms = UnityEngine.Object.FindObjectsOfType<Transform>(true);
+            if (allTransforms == null)
+            {
+                return results;
+            }
+
+            var candidates = new List<ProtocolUIElement>();
+            for (int i = 0; i < allTransforms.Length; i++)
+            {
+                Transform t = allTransforms[i];
+                if (t == null || t.gameObject == null)
+                {
+                    continue;
+                }
+
+                CollectProtocolElementsOnGameObject(t.gameObject, t, candidates);
+            }
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                if (MatchesLocator(candidates[i], locator))
+                {
+                    results.Add(candidates[i]);
+                }
+            }
+
+            return results;
+        }
+
+        private static void CollectProtocolElementsOnGameObject(
+            GameObject go,
+            Transform t,
+            List<ProtocolUIElement> results)
+        {
+            string hierarchyPath = BuildHierarchyPath(t);
+            string goName = go.name ?? string.Empty;
+            bool active = go.activeInHierarchy;
+
+            Button btn = go.GetComponent<Button>();
+            if (btn != null)
+            {
+                results.Add(new ProtocolUIElement
+                {
+                    instanceId = btn.GetInstanceID(),
+                    framework = FrameworkUGUI,
+                    automationId = string.Empty,
+                    path = hierarchyPath,
+                    name = goName,
+                    type = TypeButton,
+                    text = ExtractChildOrSelfText(go),
+                    value = string.Empty,
+                    active = active,
+                    interactable = btn.IsInteractable(),
+                    visible = active && btn.enabled,
+                    actions = new[] { "ui.click" }
+                });
+            }
+
+            Text txt = go.GetComponent<Text>();
+            if (txt != null)
+            {
+                results.Add(new ProtocolUIElement
+                {
+                    instanceId = txt.GetInstanceID(),
+                    framework = FrameworkUGUI,
+                    automationId = string.Empty,
+                    path = hierarchyPath,
+                    name = goName,
+                    type = TypeText,
+                    text = txt.text ?? string.Empty,
+                    value = string.Empty,
+                    active = active,
+                    interactable = true,
+                    visible = active && txt.enabled,
+                    actions = new string[0]
+                });
+            }
+
+            InputField input = go.GetComponent<InputField>();
+            if (input != null)
+            {
+                string inputText = input.text ?? string.Empty;
+                results.Add(new ProtocolUIElement
+                {
+                    instanceId = input.GetInstanceID(),
+                    framework = FrameworkUGUI,
+                    automationId = string.Empty,
+                    path = hierarchyPath,
+                    name = goName,
+                    type = TypeInputField,
+                    text = inputText,
+                    value = inputText,
+                    active = active,
+                    interactable = input.IsInteractable(),
+                    visible = active && input.enabled,
+                    actions = new[] { "ui.setText" }
+                });
+            }
+
+            Component tmpInput = FindTmpInputField(go);
+            if (tmpInput != null)
+            {
+                string tmpText = GetTmpInputFieldText(tmpInput);
+                bool tmpEnabled = !(tmpInput is Behaviour b) || b.enabled;
+                results.Add(new ProtocolUIElement
+                {
+                    instanceId = tmpInput.GetInstanceID(),
+                    framework = FrameworkUGUI,
+                    automationId = string.Empty,
+                    path = hierarchyPath,
+                    name = goName,
+                    type = TypeTMPInputField,
+                    text = tmpText,
+                    value = tmpText,
+                    active = active,
+                    interactable = GetTmpInputFieldInteractable(tmpInput),
+                    visible = active && tmpEnabled,
+                    actions = new[] { "ui.setText" }
+                });
+            }
+
+            Toggle toggle = go.GetComponent<Toggle>();
+            if (toggle != null)
+            {
+                results.Add(new ProtocolUIElement
+                {
+                    instanceId = toggle.GetInstanceID(),
+                    framework = FrameworkUGUI,
+                    automationId = string.Empty,
+                    path = hierarchyPath,
+                    name = goName,
+                    type = TypeToggle,
+                    text = ExtractChildOrSelfText(go),
+                    value = toggle.isOn ? "true" : "false",
+                    active = active,
+                    interactable = toggle.IsInteractable(),
+                    visible = active && toggle.enabled,
+                    actions = new[] { "ui.setValue" }
+                });
+            }
+
+            Slider slider = go.GetComponent<Slider>();
+            if (slider != null)
+            {
+                results.Add(new ProtocolUIElement
+                {
+                    instanceId = slider.GetInstanceID(),
+                    framework = FrameworkUGUI,
+                    automationId = string.Empty,
+                    path = hierarchyPath,
+                    name = goName,
+                    type = TypeSlider,
+                    text = string.Empty,
+                    value = slider.value.ToString(CultureInfo.InvariantCulture),
+                    active = active,
+                    interactable = slider.IsInteractable(),
+                    visible = active && slider.enabled,
+                    actions = new[] { "ui.setValue" }
+                });
+            }
+
+            Dropdown dropdown = go.GetComponent<Dropdown>();
+            if (dropdown != null)
+            {
+                string selectedText = GetDropdownSelectedText(dropdown);
+                results.Add(new ProtocolUIElement
+                {
+                    instanceId = dropdown.GetInstanceID(),
+                    framework = FrameworkUGUI,
+                    automationId = string.Empty,
+                    path = hierarchyPath,
+                    name = goName,
+                    type = TypeDropdown,
+                    text = selectedText,
+                    value = dropdown.value.ToString(CultureInfo.InvariantCulture),
+                    active = active,
+                    interactable = dropdown.IsInteractable(),
+                    visible = active && dropdown.enabled,
+                    actions = new[] { "ui.setValue" }
+                });
+            }
+        }
+
+        private static bool MatchesLocator(ProtocolUIElement element, UILocator locator)
+        {
+            if (locator == null || locator.IsEmpty())
+            {
+                return true;
+            }
+
+            if (locator.instanceId != 0 && element.instanceId != locator.instanceId)
+            {
+                return false;
+            }
+            if (!string.IsNullOrEmpty(locator.framework) &&
+                !string.Equals(element.framework, locator.framework, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            if (!string.IsNullOrEmpty(locator.automationId) &&
+                !string.Equals(element.automationId, locator.automationId, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            if (!string.IsNullOrEmpty(locator.path) &&
+                !string.Equals(element.path, locator.path, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            if (!string.IsNullOrEmpty(locator.name) &&
+                !string.Equals(element.name, locator.name, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            if (!string.IsNullOrEmpty(locator.text) &&
+                !string.Equals(element.text, locator.text, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            if (!string.IsNullOrEmpty(locator.type))
+            {
+                string normalizedType = NormalizeSupportedType(locator.type);
+                string targetType = normalizedType ?? locator.type;
+                if (!string.Equals(element.type, targetType, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static string SafeGetApplicationId()
+        {
+            try
+            {
+                return Application.identifier ?? string.Empty;
+            }
+            catch (Exception)
+            {
+                return string.Empty;
+            }
+        }
+
+        private static string SafeGetApplicationVersion()
+        {
+            try
+            {
+                return Application.version ?? string.Empty;
+            }
+            catch (Exception)
+            {
+                return string.Empty;
+            }
+        }
 
         private static readonly string[] SupportedTypes = new string[]
         {
             TypeButton,
             TypeText,
             TypeInputField,
+            TypeTMPInputField,
             TypeToggle,
             TypeSlider,
             TypeDropdown
@@ -189,6 +637,15 @@ namespace GameLifter.SDK
                 if (input != null)
                 {
                     results.Add(CreateElementInfo(go, t, input.GetInstanceID(), TypeInputField, input.IsInteractable(), input.text ?? string.Empty));
+                }
+            }
+
+            if (canonicalFilter == null || canonicalFilter == TypeTMPInputField)
+            {
+                Component tmpInput = FindTmpInputField(go);
+                if (tmpInput != null)
+                {
+                    results.Add(CreateElementInfo(go, t, tmpInput.GetInstanceID(), TypeTMPInputField, GetTmpInputFieldInteractable(tmpInput), GetTmpInputFieldText(tmpInput)));
                 }
             }
 
@@ -325,6 +782,65 @@ namespace GameLifter.SDK
             }
             segments.Reverse();
             return "/" + string.Join("/", segments.ToArray());
+        }
+
+        internal static Component FindTmpInputField(GameObject go)
+        {
+            if (go == null)
+            {
+                return null;
+            }
+
+            Component[] components = go.GetComponents<Component>();
+            if (components == null)
+            {
+                return null;
+            }
+
+            for (int i = 0; i < components.Length; i++)
+            {
+                Component comp = components[i];
+                if (comp != null && string.Equals(comp.GetType().FullName, "TMPro.TMP_InputField", StringComparison.Ordinal))
+                {
+                    return comp;
+                }
+            }
+            return null;
+        }
+
+        internal static string GetTmpInputFieldText(Component tmpInput)
+        {
+            if (tmpInput == null)
+            {
+                return string.Empty;
+            }
+
+            PropertyInfo textProp = tmpInput.GetType().GetProperty("text", BindingFlags.Public | BindingFlags.Instance);
+            if (textProp != null)
+            {
+                object val = textProp.GetValue(tmpInput, null);
+                return val as string ?? string.Empty;
+            }
+            return string.Empty;
+        }
+
+        internal static bool GetTmpInputFieldInteractable(Component tmpInput)
+        {
+            if (tmpInput == null)
+            {
+                return false;
+            }
+
+            MethodInfo isInteractableMethod = tmpInput.GetType().GetMethod("IsInteractable", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            if (isInteractableMethod != null)
+            {
+                object result = isInteractableMethod.Invoke(tmpInput, null);
+                if (result is bool b)
+                {
+                    return b;
+                }
+            }
+            return true;
         }
     }
 }

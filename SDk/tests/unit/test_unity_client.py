@@ -982,6 +982,34 @@ def test_ui_methods_validation_errors() -> None:
                 client.invoke_ui(UnityUILocator(framework="custom", automation_id="x"), "")
 
 
+def test_logs_subscribe_receives_split_large_batches_within_frame_limit_via_mock_server() -> None:
+    def handler(ws: ServerConnection) -> None:
+        try:
+            for msg in ws:
+                req = json.loads(msg)
+                req_id = req["id"]
+                method = req["method"]
+                if method == "authenticate":
+                    ws.send(json.dumps({"id": req_id, "ok": True, "error": None, "result": _make_info_result("sess-split")}))
+                elif method == "logs.subscribe":
+                    ws.send(json.dumps({"id": req_id, "ok": True, "error": None, "result": {"accepted": True}}))
+                    # Simulate Unity splitting >1.4 MB of logs into multiple <512 KB event frames
+                    big_msg = "X" * (300 * 1024)
+                    for seq in range(1, 6):
+                        ev = _make_log_event_payload(seq, big_msg)
+                        ev["data"]["hasMore"] = seq < 5
+                        ws.send(json.dumps(ev))
+        except ConnectionClosed:
+            pass
+
+    with _mock_ws_server(handler) as url:
+        with UnityClient(url) as client:
+            client.authenticate(VALID_TOKEN)
+            client.subscribe_logs(after_sequence=0)
+            events = client.read_log_events(timeout=2.0, max_events=5)
+            assert [e.data.entries[0].sequence for e in events] == [1, 2, 3, 4, 5]
+
+
 def _make_log_event_payload(seq: int, message: str = "msg") -> dict:
     return {
         "eventName": "logs",

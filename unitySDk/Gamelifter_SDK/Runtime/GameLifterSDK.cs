@@ -162,6 +162,24 @@ namespace GameLifter.SDK
         }
 
         /// <summary>
+        /// Registers a game-specific custom command handler with Protocol 1.0 descriptor metadata.
+        /// </summary>
+        public void RegisterCommand(
+            string commandName,
+            CustomCommandHandler handler,
+            string description,
+            bool readOnly = false,
+            string argumentsSchemaJson = "{}",
+            string resultSchemaJson = "{}")
+        {
+            if (_customCommandRegistry == null)
+            {
+                throw new InvalidOperationException("Custom command registry is unavailable.");
+            }
+            _customCommandRegistry.RegisterCommand(commandName, handler, description, readOnly, argumentsSchemaJson, resultSchemaJson);
+        }
+
+        /// <summary>
         /// Unregisters a previously registered custom game command.
         /// Returns true if the command was found and removed.
         /// </summary>
@@ -172,6 +190,46 @@ namespace GameLifter.SDK
                 return false;
             }
             return _customCommandRegistry.UnregisterCommand(commandName);
+        }
+
+        /// <summary>
+        /// Registers a target-scoped custom UI action handler (<c>ui.invoke</c>) by instanceId.
+        /// </summary>
+        public void RegisterUIAction(int instanceId, string actionName, UIActionHandler handler)
+        {
+            if (!(_uiInteractionProvider is UnityUIInteractionProvider provider))
+            {
+                throw new InvalidOperationException("Default UnityUIInteractionProvider is unavailable.");
+            }
+            provider.RegisterAction(instanceId, actionName, handler);
+        }
+
+        /// <summary>
+        /// Registers a target-scoped custom UI action handler (<c>ui.invoke</c>) by hierarchy path.
+        /// </summary>
+        public void RegisterUIAction(string hierarchyPath, string actionName, UIActionHandler handler)
+        {
+            if (!(_uiInteractionProvider is UnityUIInteractionProvider provider))
+            {
+                throw new InvalidOperationException("Default UnityUIInteractionProvider is unavailable.");
+            }
+            provider.RegisterAction(hierarchyPath, actionName, handler);
+        }
+
+        /// <summary>
+        /// Unregisters a target-scoped custom UI action handler (<c>ui.invoke</c>) by instanceId.
+        /// </summary>
+        public bool UnregisterUIAction(int instanceId, string actionName)
+        {
+            return (_uiInteractionProvider is UnityUIInteractionProvider provider) && provider.UnregisterAction(instanceId, actionName);
+        }
+
+        /// <summary>
+        /// Unregisters a target-scoped custom UI action handler (<c>ui.invoke</c>) by hierarchy path.
+        /// </summary>
+        public bool UnregisterUIAction(string hierarchyPath, string actionName)
+        {
+            return (_uiInteractionProvider is UnityUIInteractionProvider provider) && provider.UnregisterAction(hierarchyPath, actionName);
         }
 
         /// <summary>

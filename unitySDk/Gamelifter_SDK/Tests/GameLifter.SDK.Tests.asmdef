@@ -2,7 +2,8 @@
   "name": "GameLifter.SDK.Tests",
   "rootNamespace": "GameLifter.SDK.Tests",
   "references": [
-    "GameLifter.SDK"
+    "GameLifter.SDK",
+    "UnityEngine.UI"
   ],
   "optionalUnityReferences": [
     "TestAssemblies"

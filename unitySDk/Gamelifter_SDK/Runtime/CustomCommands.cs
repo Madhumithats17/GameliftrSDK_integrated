@@ -52,6 +52,19 @@ namespace GameLifter.SDK
     }
 
     /// <summary>
+    /// Protocol 1.0 metadata descriptor for a registered custom command (<c>commands.describe</c>).
+    /// </summary>
+    [Serializable]
+    public class CustomCommandDescriptor
+    {
+        public string name;
+        public string description;
+        public bool readOnly;
+        public string argumentsSchemaJson;
+        public string resultSchemaJson;
+    }
+
+    /// <summary>
     /// Delegate signature for game-registered custom command handlers.
     /// </summary>
     public delegate CustomCommandResult CustomCommandHandler(CustomCommandContext context);
@@ -69,6 +82,17 @@ namespace GameLifter.SDK
         void RegisterCommand(string commandName, CustomCommandHandler handler);
 
         /// <summary>
+        /// Registers a custom game command handler with Protocol 1.0 descriptor metadata.
+        /// </summary>
+        void RegisterCommand(
+            string commandName,
+            CustomCommandHandler handler,
+            string description,
+            bool readOnly = false,
+            string argumentsSchemaJson = "{}",
+            string resultSchemaJson = "{}");
+
+        /// <summary>
         /// Unregisters a previously registered custom game command.
         /// Returns true if the command was found and removed.
         /// </summary>
@@ -78,6 +102,16 @@ namespace GameLifter.SDK
         /// Returns true if a custom command with the specified name is currently registered.
         /// </summary>
         bool IsCommandRegistered(string commandName);
+
+        /// <summary>
+        /// Returns all currently registered custom command names.
+        /// </summary>
+        string[] ListCommands();
+
+        /// <summary>
+        /// Returns Protocol 1.0 descriptor metadata for all registered custom commands.
+        /// </summary>
+        CustomCommandDescriptor[] DescribeCommands();
 
         /// <summary>
         /// Executes a registered custom command on the Unity main thread and returns a validated result.
@@ -92,18 +126,40 @@ namespace GameLifter.SDK
     /// </summary>
     public class CustomCommandRegistry : ICustomCommandRegistry
     {
+        public const int MaxCommandNameLength = 128;
+        public const int MaxDescriptionLength = 512;
+        public const int MaxArgumentsSchemaLength = 4096;
+        public const int MaxResultSchemaLength = 16384;
+
+        private sealed class RegisteredCommandEntry
+        {
+            public CustomCommandHandler Handler;
+            public CustomCommandDescriptor Descriptor;
+        }
+
         private static readonly HashSet<string> ReservedBuiltInCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "authenticate",
             "ping",
+            "hierarchy.children",
             "gameobject.find",
             "ui.find",
+            "ui.get",
+            "ui.click",
+            "ui.setText",
+            "ui.setValue",
+            "ui.invoke",
             "ui.interact",
-            "logs.get"
+            "logs.get",
+            "logs.subscribe",
+            "logs.unsubscribe",
+            "commands.list",
+            "commands.describe",
+            "commands.execute"
         };
 
-        private readonly Dictionary<string, CustomCommandHandler> _commands =
-            new Dictionary<string, CustomCommandHandler>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, RegisteredCommandEntry> _commands =
+            new Dictionary<string, RegisteredCommandEntry>(StringComparer.OrdinalIgnoreCase);
         private readonly object _lock = new object();
 
         /// <summary>
@@ -118,6 +174,13 @@ namespace GameLifter.SDK
             }
 
             string trimmed = commandName.Trim();
+            if (trimmed.Length > MaxCommandNameLength)
+            {
+                throw new ArgumentException(
+                    string.Format("Custom command name exceeds {0} characters.", MaxCommandNameLength),
+                    "commandName");
+            }
+
             for (int i = 0; i < trimmed.Length; i++)
             {
                 char c = trimmed[i];
@@ -142,11 +205,59 @@ namespace GameLifter.SDK
 
         public void RegisterCommand(string commandName, CustomCommandHandler handler)
         {
+            RegisterCommand(commandName, handler, string.Empty, false, "{}", "{}");
+        }
+
+        public void RegisterCommand(
+            string commandName,
+            CustomCommandHandler handler,
+            string description,
+            bool readOnly = false,
+            string argumentsSchemaJson = "{}",
+            string resultSchemaJson = "{}")
+        {
             string normalized = ValidateAndNormalizeCommandName(commandName);
             if (handler == null)
             {
                 throw new ArgumentNullException("handler", "Custom command handler cannot be null.");
             }
+
+            string normalizedDesc = description ?? string.Empty;
+            if (normalizedDesc.Length > MaxDescriptionLength)
+            {
+                throw new ArgumentException(
+                    string.Format("Command description exceeds {0} characters.", MaxDescriptionLength),
+                    "description");
+            }
+
+            string normalizedArgsSchema = string.IsNullOrWhiteSpace(argumentsSchemaJson) ? "{}" : argumentsSchemaJson.Trim();
+            if (normalizedArgsSchema.Length > MaxArgumentsSchemaLength)
+            {
+                throw new ArgumentException(
+                    string.Format("argumentsSchemaJson exceeds {0} characters.", MaxArgumentsSchemaLength),
+                    "argumentsSchemaJson");
+            }
+
+            string normalizedResSchema = string.IsNullOrWhiteSpace(resultSchemaJson) ? "{}" : resultSchemaJson.Trim();
+            if (normalizedResSchema.Length > MaxResultSchemaLength)
+            {
+                throw new ArgumentException(
+                    string.Format("resultSchemaJson exceeds {0} characters.", MaxResultSchemaLength),
+                    "resultSchemaJson");
+            }
+
+            var entry = new RegisteredCommandEntry
+            {
+                Handler = handler,
+                Descriptor = new CustomCommandDescriptor
+                {
+                    name = normalized,
+                    description = normalizedDesc,
+                    readOnly = readOnly,
+                    argumentsSchemaJson = normalizedArgsSchema,
+                    resultSchemaJson = normalizedResSchema
+                }
+            };
 
             lock (_lock)
             {
@@ -156,7 +267,7 @@ namespace GameLifter.SDK
                         string.Format("Custom command '{0}' is already registered.", normalized));
                 }
 
-                _commands[normalized] = handler;
+                _commands[normalized] = entry;
             }
         }
 
@@ -186,6 +297,41 @@ namespace GameLifter.SDK
             }
         }
 
+        public string[] ListCommands()
+        {
+            lock (_lock)
+            {
+                var names = new string[_commands.Count];
+                _commands.Keys.CopyTo(names, 0);
+                Array.Sort(names, StringComparer.Ordinal);
+                return names;
+            }
+        }
+
+        public CustomCommandDescriptor[] DescribeCommands()
+        {
+            lock (_lock)
+            {
+                var list = new List<CustomCommandDescriptor>(_commands.Count);
+                foreach (RegisteredCommandEntry entry in _commands.Values)
+                {
+                    if (entry != null && entry.Descriptor != null)
+                    {
+                        list.Add(new CustomCommandDescriptor
+                        {
+                            name = entry.Descriptor.name,
+                            description = entry.Descriptor.description,
+                            readOnly = entry.Descriptor.readOnly,
+                            argumentsSchemaJson = entry.Descriptor.argumentsSchemaJson,
+                            resultSchemaJson = entry.Descriptor.resultSchemaJson
+                        });
+                    }
+                }
+                list.Sort((a, b) => string.Compare(a.name, b.name, StringComparison.Ordinal));
+                return list.ToArray();
+            }
+        }
+
         public CustomCommandResult ExecuteCommand(CustomCommandContext context)
         {
             if (context == null || string.IsNullOrWhiteSpace(context.command))
@@ -194,16 +340,16 @@ namespace GameLifter.SDK
             }
 
             string commandName = context.command.Trim();
-            CustomCommandHandler handler;
+            RegisteredCommandEntry entry;
             lock (_lock)
             {
-                if (!_commands.TryGetValue(commandName, out handler))
+                if (!_commands.TryGetValue(commandName, out entry) || entry == null || entry.Handler == null)
                 {
                     return CustomCommandResult.Failure(string.Format("Unknown action '{0}'.", commandName));
                 }
             }
 
-            CustomCommandResult outcome = handler(context);
+            CustomCommandResult outcome = entry.Handler(context);
             if (outcome == null)
             {
                 return CustomCommandResult.Failure(
